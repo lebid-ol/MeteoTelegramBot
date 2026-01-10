@@ -1,21 +1,28 @@
-﻿using Telegram.Bot;
+﻿using System.Diagnostics;
+using Minio;
+using Minio.DataModel.Args;
+using Telegram.Bot;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 
-
 namespace MeteoTelegramApi.Services
 {
-
     public class TelegramBotService : BackgroundService
     {
         private readonly ITelegramBotClient _bot;
         private readonly WeatherService _weather;
+        private readonly IMinioClient _minioClient;
 
         public TelegramBotService(ITelegramBotClient bot, WeatherService weather)
         {
             _bot = bot;
             _weather = weather;
+            _minioClient = new MinioClient()
+                .WithEndpoint("localhost:9000")
+                .WithCredentials("minioadmin", "minioadmin") 
+                .WithSSL(false)
+                .Build();
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -33,16 +40,27 @@ namespace MeteoTelegramApi.Services
 
         private async Task HandleUpdateAsync(ITelegramBotClient bot, Update update, CancellationToken ct)
         {
-            if (update.Message?.Text is null) return;
+            var message = update.Message;
+            if (message is null) return;
 
-            var chatId = update.Message.Chat.Id;
-            var text = update.Message.Text.Trim();
+            var chatId = message.Chat.Id;
+
+            // 1) Сначала фото (у фото Text == null)
+            if (message.Type == MessageType.Photo && message.Photo?.Length > 0)
+            {
+                await HandlePhoto(bot, message, ct);
+                return;
+            }
+
+            // 2) Потом текст
+            var text = message.Text?.Trim();
+            if (string.IsNullOrWhiteSpace(text)) return;
 
             if (text == "/start")
             {
                 await bot.SendTextMessageAsync(
                     chatId,
-                    "Напиши город (например: Kyiv) или команду:\n/weather Kyiv",
+                    "Напиши город (например: Kyiv) или команду:\n/weather Kyiv.\n\nИли пришли фото — я залью в MinIO.",
                     cancellationToken: ct);
                 return;
             }
@@ -60,8 +78,75 @@ namespace MeteoTelegramApi.Services
                 return;
             }
 
-            // Если просто текст — считаем, что это город
             await SendWeather(chatId, text, ct);
+        }
+
+        private async Task HandlePhoto(ITelegramBotClient bot, Message message, CancellationToken ct)
+        {
+            try
+            {
+                Debug.WriteLine("=== PHOTO FLOW START ===");
+
+                // Берём самое большое фото
+                var fileId = message.Photo!.Last().FileId;
+                Debug.WriteLine($"Telegram fileId: {fileId}");
+
+                // Получаем путь к файлу
+                var tgFile = await bot.GetFile(fileId, ct);
+                Debug.WriteLine($"Telegram filePath: {tgFile.FilePath}");
+
+                if (string.IsNullOrWhiteSpace(tgFile.FilePath))
+                    throw new InvalidOperationException("tgFile.FilePath is empty (Telegram did not return file path).");
+
+                // Скачиваем по FilePath (НЕ по fileId!)
+                await using var stream = new MemoryStream();
+                await bot.DownloadFile(tgFile.FilePath, stream, ct);
+                stream.Position = 0;
+
+                Debug.WriteLine($"Downloaded bytes: {stream.Length}");
+                if (stream.Length == 0)
+                    throw new InvalidOperationException("Downloaded file is empty (0 bytes).");
+
+                const string bucket = "telebot";
+
+                // Проверяем bucket
+                var exists = await _minioClient.BucketExistsAsync(
+                    new BucketExistsArgs().WithBucket(bucket),
+                    ct);
+
+                Debug.WriteLine($"Bucket '{bucket}' exists: {exists}");
+
+                if (!exists)
+                {
+                    Debug.WriteLine($"Creating bucket '{bucket}'...");
+                    await _minioClient.MakeBucketAsync(new MakeBucketArgs().WithBucket(bucket), ct);
+                    Debug.WriteLine("Bucket created.");
+                }
+
+                // Загружаем в MinIO
+                var objectName = $"{Guid.NewGuid()}.jpg";
+                Debug.WriteLine($"Uploading object: {objectName}");
+
+                var putObjectArgs = new PutObjectArgs()
+                    .WithBucket(bucket)
+                    .WithObject(objectName)
+                    .WithContentType("image/jpeg")
+                    .WithStreamData(stream)
+                    .WithObjectSize(stream.Length);
+
+                await _minioClient.PutObjectAsync(putObjectArgs, ct);
+
+                Debug.WriteLine("✅ PutObjectAsync OK");
+                Debug.WriteLine("=== PHOTO FLOW END ===");
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("❌ PHOTO UPLOAD FAILED");
+                Debug.WriteLine(ex.ToString());
+
+                // Чтобы Visual Studio показала точку падения и стек:
+                throw;
+            }
         }
 
         private async Task SendWeather(long chatId, string city, CancellationToken ct)
@@ -84,7 +169,7 @@ namespace MeteoTelegramApi.Services
 
             var place = BuildPlace(geo);
             var nowLine = BuildNowLine(forecast);
-            var nextLines = BuildNextHours(forecast, 6); // ближайшие 6 часов
+            var nextLines = BuildNextHours(forecast, 6);
 
             var msg =
                 $"🌍 {place}\n" +
@@ -108,7 +193,6 @@ namespace MeteoTelegramApi.Services
             if (f.CurrentTemp is not null && f.CurrentWind is not null)
                 return $"🌡 Сейчас: {f.CurrentTemp:0.#}°C, 💨 ветер {f.CurrentWind:0.#} м/с";
 
-            // Фолбэк: берём первую точку hourly
             if (f.Temp.Count > 0 && f.Wind.Count > 0 && f.Time.Count > 0)
                 return $"🌡 Ближайшее: {f.Temp[0]:0.#}°C, 💨 {f.Wind[0]:0.#} м/с (в {ShortTime(f.Time[0])})";
 
@@ -130,7 +214,6 @@ namespace MeteoTelegramApi.Services
 
         private static string ShortTime(string iso)
         {
-            // iso часто вида "2025-12-26T18:00"
             var tIndex = iso.IndexOf('T');
             if (tIndex >= 0 && iso.Length >= tIndex + 6)
                 return iso.Substring(tIndex + 1, 5);
@@ -139,9 +222,10 @@ namespace MeteoTelegramApi.Services
 
         private Task HandleErrorAsync(ITelegramBotClient bot, Exception ex, CancellationToken ct)
         {
+            Console.WriteLine("BOT ERROR:");
             Console.WriteLine(ex.ToString());
+            Debug.WriteLine(ex.ToString());
             return Task.CompletedTask;
         }
     }
-
 }
